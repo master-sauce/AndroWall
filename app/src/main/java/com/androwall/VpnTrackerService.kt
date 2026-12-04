@@ -4,11 +4,13 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.androwall.data.*
@@ -33,6 +35,14 @@ class VpnTrackerService : VpnService() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val writeMutex = Mutex()
     private var initialized = false
+
+    /** True when establish() failed because the user never granted VPN consent. */
+    @Volatile
+    private var needsConsent = false
+
+    /** True when per-app mode has no enabled app and system-wide mode is off. */
+    @Volatile
+    private var noTargets = false
 
     @Volatile
     private var vpnGeneration = 0L
@@ -95,6 +105,20 @@ class VpnTrackerService : VpnService() {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit().putBoolean(KEY_SYSTEM_WIDE, enabled).apply()
         }
+
+        /**
+         * Wakes a visible Quick Settings tile so it re-reads [isRunning] the
+         * instant a state change lands from the app, a notification action or
+         * the service itself. No-op when the tile isn't on screen.
+         */
+        fun requestTileRefresh(context: Context) {
+            runCatching {
+                TileService.requestListeningState(
+                    context,
+                    ComponentName(context, VpnTileService::class.java)
+                )
+            }
+        }
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -105,6 +129,11 @@ class VpnTrackerService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Every entry point (app UI, notification action, QS tile, OS restart)
+        // must bring up prefs + rule cache + the foreground notification.
+        // ACTION_START_VPN used to skip this and start with empty rules.
+        ensureInitialized()
+
         when (intent?.action) {
 
             ACTION_STOP_VPN -> {
@@ -136,30 +165,34 @@ class VpnTrackerService : VpnService() {
             ACTION_REPOST_NOTIF -> {
                 // OS dismissed the notification — re-post before the user notices
                 startForeground(NOTIF_ID, buildNotification(_isRunning.value))
+                requestTileRefresh(this)
                 return START_STICKY
             }
         }
 
         // ── Normal start (app UI or system restart) ───────────────────────────
-        if (!initialized) {
-            initialized = true
-            startForeground(NOTIF_ID, buildNotification(running = false))
-
-            // Initialize EasyList filter engine (auto-updates if stale)
-            FilterListRepo.init(this)
-
-            // Keep rule cache in sync reactively
-            serviceScope.launch {
-                AppDatabase.getDatabase(this@VpnTrackerService)
-                    .appDao().getAllRules().collect { rules ->
-                        cachedRules = rules.filter { it.isEnabled }
-                        Log.d(TAG, "Rule cache updated — ${cachedRules.size} active entries")
-                    }
-            }
-        }
-
         startVpn()
         return START_STICKY
+    }
+
+    private fun ensureInitialized() {
+        if (initialized) return
+        initialized = true
+        loadPersistedMode(this)
+        loadPersistedSystemWide(this)
+        startForeground(NOTIF_ID, buildNotification(running = false))
+
+        // Initialize EasyList filter engine (auto-updates if stale)
+        FilterListRepo.init(this)
+
+        // Keep rule cache in sync reactively
+        serviceScope.launch {
+            AppDatabase.getDatabase(this@VpnTrackerService)
+                .appDao().getAllRules().collect { rules ->
+                    cachedRules = rules.filter { it.isEnabled }
+                    Log.d(TAG, "Rule cache updated — ${cachedRules.size} active entries")
+                }
+        }
     }
 
     override fun onDestroy() {
@@ -183,12 +216,17 @@ class VpnTrackerService : VpnService() {
             try {
                 if (setupVpn()) {
                     if (myGen != vpnGeneration) return@Thread
+                    needsConsent = false
                     _isRunning.value = true
-                    updateNotification(running = true)
+                    publishState(running = true)
                     processPackets()          // blocks until interrupted
                 } else {
                     if (myGen != vpnGeneration) return@Thread
+                    // Distinguish "nothing to filter" from "consent never granted"
+                    needsConsent = !noTargets && vpnInterface == null &&
+                            VpnService.prepare(this) != null
                     Log.w(TAG, "startVpn: no enabled apps or establish() returned null")
+                    publishState(running = false)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "VPN thread error", e)
@@ -198,7 +236,7 @@ class VpnTrackerService : VpnService() {
                     vpnThread = null
                     runCatching { vpnInterface?.close() }
                     vpnInterface = null
-                    updateNotification(running = false)
+                    publishState(running = false)
                 }
             }
         }, "VpnTrackerThread").also { vpnThread = it }.start()
@@ -216,7 +254,8 @@ class VpnTrackerService : VpnService() {
         runCatching { vpnInterface?.close() }
         vpnInterface = null
         _isRunning.value = false
-        updateNotification(running = false)
+        needsConsent = false
+        publishState(running = false)
         Log.d(TAG, "VPN tunnel closed — service now in standby")
     }
 
@@ -228,7 +267,11 @@ class VpnTrackerService : VpnService() {
         val enabled = configs.filter { it.isFilteringEnabled }
 
         // System-wide mode: tunnel all apps. Per-app mode: require at least one enabled.
-        if (!_systemWide.value && enabled.isEmpty()) return false
+        if (!_systemWide.value && enabled.isEmpty()) {
+            noTargets = true
+            return false
+        }
+        noTargets = false
 
         val builder = Builder()
             .setSession("Androwall")
@@ -524,8 +567,12 @@ class VpnTrackerService : VpnService() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(if (running) "ANDROWALL  //  ACTIVE" else "ANDROWALL  //  STANDBY")
             .setContentText(
-                if (running) "DNS interception online"
-                else "Engine offline tap START"
+                when {
+                    running -> "DNS interception online"
+                    noTargets -> "No apps enabled — open the app to pick targets"
+                    needsConsent -> "VPN permission required — tap to open the app"
+                    else -> "Engine offline tap START"
+                }
             )
             .setSmallIcon(R.drawable.ic_shield)
             .setOngoing(true)                       // disables swipe on API < 34
@@ -545,9 +592,16 @@ class VpnTrackerService : VpnService() {
             .build()
     }
 
-    private fun updateNotification(running: Boolean) {
+    /**
+     * Single publish point for every surface that mirrors VPN state.
+     * Notification and Quick Settings tile therefore can never drift: both
+     * derive from [_isRunning] and both are re-emitted here on every transition
+     * (app UI, notification action, tile tap, thread death).
+     */
+    private fun publishState(running: Boolean) {
         getSystemService(NotificationManager::class.java)
             ?.notify(NOTIF_ID, buildNotification(running))
+        requestTileRefresh(this)
     }
 
     private fun createNotificationChannel() {
